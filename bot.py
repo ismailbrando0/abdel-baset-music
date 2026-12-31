@@ -12,39 +12,33 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 load_dotenv()
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("abdel-baset-music")
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 LAVALINK_URI = os.getenv("LAVALINK_URI")
 LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD")
 DB_PATH = os.getenv("DATABASE_PATH", "data/playlists.sqlite3")
-GOLD = discord.Color.from_rgb(190, 151, 65)
+GOLD = discord.Color.from_rgb(196, 158, 70)
 
 
-class PlaylistStore:
-    def __init__(self, path: str):
-        self.path = path
-        self.db = None
+class Store:
+    def __init__(self):
+        self.db: aiosqlite.Connection | None = None
 
     async def open(self):
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        self.db = await aiosqlite.connect(self.path)
-        await self.db.execute("PRAGMA foreign_keys = ON")
+        os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+        self.db = await aiosqlite.connect(DB_PATH)
+        await self.db.execute("PRAGMA foreign_keys=ON")
         await self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS playlists (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_id INTEGER NOT NULL,
-                name TEXT NOT NULL COLLATE NOCASE,
-                UNIQUE(owner_id, name)
-            );
-            CREATE TABLE IF NOT EXISTS playlist_tracks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-                position INTEGER NOT NULL,
-                url TEXT NOT NULL,
-                UNIQUE(playlist_id, position)
-            );
+        CREATE TABLE IF NOT EXISTS playlists(
+          id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL,
+          name TEXT NOT NULL COLLATE NOCASE, UNIQUE(owner_id,name));
+        CREATE TABLE IF NOT EXISTS tracks(
+          id INTEGER PRIMARY KEY, playlist_id INTEGER NOT NULL
+          REFERENCES playlists(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL, url TEXT NOT NULL,
+          UNIQUE(playlist_id,position));
         """)
         await self.db.commit()
 
@@ -60,228 +54,253 @@ class PlaylistStore:
         except aiosqlite.IntegrityError:
             return False
 
-    async def get(self, owner: int, name: str):
-        cur = await self.db.execute(
-            "SELECT id,name FROM playlists WHERE owner_id=? AND name=?", (owner, name)
-        )
-        return await cur.fetchone()
-
-    async def list(self, owner: int):
+    async def mine(self, owner: int):
         cur = await self.db.execute("""
-            SELECT p.id,p.name,COUNT(t.id)
-            FROM playlists p LEFT JOIN playlist_tracks t ON t.playlist_id=p.id
-            WHERE p.owner_id=? GROUP BY p.id ORDER BY p.name
+          SELECT p.id,p.name,COUNT(t.id) FROM playlists p
+          LEFT JOIN tracks t ON t.playlist_id=p.id
+          WHERE p.owner_id=? GROUP BY p.id ORDER BY p.name
         """, (owner,))
         return await cur.fetchall()
 
-    async def delete(self, owner: int, name: str) -> bool:
-        cur = await self.db.execute("DELETE FROM playlists WHERE owner_id=? AND name=?", (owner, name))
+    async def get(self, owner: int, name: str):
+        cur = await self.db.execute(
+            "SELECT id,name FROM playlists WHERE owner_id=? AND name=?", (owner,name))
+        return await cur.fetchone()
+
+    async def delete(self, owner: int, name: str):
+        cur = await self.db.execute(
+            "DELETE FROM playlists WHERE owner_id=? AND name=?", (owner,name))
         await self.db.commit()
         return cur.rowcount > 0
 
-    async def add(self, playlist_id: int, url: str) -> int:
+    async def add(self, pid: int, url: str):
         cur = await self.db.execute(
-            "SELECT COALESCE(MAX(position),0)+1 FROM playlist_tracks WHERE playlist_id=?",
-            (playlist_id,),
-        )
-        (position,) = await cur.fetchone()
+            "SELECT COALESCE(MAX(position),0)+1 FROM tracks WHERE playlist_id=?", (pid,))
+        (pos,) = await cur.fetchone()
         await self.db.execute(
-            "INSERT INTO playlist_tracks(playlist_id,position,url) VALUES(?,?,?)",
-            (playlist_id, position, url),
-        )
+            "INSERT INTO tracks(playlist_id,position,url) VALUES(?,?,?)", (pid,pos,url))
         await self.db.commit()
-        return position
+        return pos
 
-    async def tracks(self, playlist_id: int):
+    async def tracks(self, pid: int):
         cur = await self.db.execute(
-            "SELECT position,url FROM playlist_tracks WHERE playlist_id=? ORDER BY position",
-            (playlist_id,),
-        )
+            "SELECT position,url FROM tracks WHERE playlist_id=? ORDER BY position", (pid,))
         return await cur.fetchall()
 
-    async def remove(self, playlist_id: int, position: int) -> bool:
+    async def remove(self, pid: int, pos: int):
         cur = await self.db.execute(
-            "DELETE FROM playlist_tracks WHERE playlist_id=? AND position=?",
-            (playlist_id, position),
-        )
+            "DELETE FROM tracks WHERE playlist_id=? AND position=?", (pid,pos))
         await self.db.commit()
         if not cur.rowcount:
             return False
         await self.db.execute(
-            "UPDATE playlist_tracks SET position=position-1 WHERE playlist_id=? AND position>?",
-            (playlist_id, position),
-        )
+            "UPDATE tracks SET position=position-1 WHERE playlist_id=? AND position>?", (pid,pos))
         await self.db.commit()
         return True
 
 
-store = PlaylistStore(DB_PATH)
+store = Store()
 
 
-async def player_for(interaction: discord.Interaction, connect: bool = False):
-    if not interaction.guild or not isinstance(interaction.user, discord.Member):
-        await interaction.response.send_message("استخدم الأمر داخل سيرفر Discord.", ephemeral=True)
+def embed_for(track: wavelink.Playable, user: discord.abc.User):
+    e = discord.Embed(title="🎵 NOW PLAYING", color=GOLD)
+    e.description = f"**[{track.title}]({track.uri})**"
+    e.add_field(name="Artist", value=track.author or "Unknown", inline=True)
+    e.add_field(name="Requested by", value=user.mention, inline=True)
+    if track.length:
+        e.add_field(name="Duration", value=f"{track.length//60000}:{(track.length//1000)%60:02d}", inline=True)
+    if track.artwork:
+        e.set_thumbnail(url=track.artwork)
+    e.set_footer(text="ABDEL BASET HAMOUDA • MUSIC")
+    return e
+
+
+async def voice_player(inter: discord.Interaction, connect: bool = False):
+    if not inter.guild or not isinstance(inter.user, discord.Member):
+        await inter.response.send_message("استخدم الأمر داخل سيرفر.", ephemeral=True)
         return None
-    if not interaction.user.voice or not interaction.user.voice.channel:
-        await interaction.response.send_message("ادخل روم صوتي الأول.", ephemeral=True)
+    if not inter.user.voice or not inter.user.voice.channel:
+        await inter.response.send_message("ادخل روم صوتي الأول.", ephemeral=True)
         return None
     if not LAVALINK_URI or not LAVALINK_PASSWORD:
-        await interaction.response.send_message(
-            "محرك الصوت غير مربوط بعد. قوائمك محفوظة، لكن التشغيل يحتاج إعداد خادم صوتي.",
-            ephemeral=True,
-        )
+        await inter.response.send_message("محرك الصوت غير مضبوط بعد. إعدادات القوائم متاحة، والتشغيل ينتظر ربط Lavalink.", ephemeral=True)
         return None
-    player = interaction.guild.voice_client
+    player = inter.guild.voice_client
     if player is None and connect:
-        player = await interaction.user.voice.channel.connect(cls=wavelink.Player)
-    elif player and player.channel != interaction.user.voice.channel:
-        await player.move_to(interaction.user.voice.channel)
+        player = await inter.user.voice.channel.connect(cls=wavelink.Player)
+    elif player and player.channel != inter.user.voice.channel:
+        await player.move_to(inter.user.voice.channel)
     return player
 
 
-async def enqueue(player: wavelink.Player, track: wavelink.Playable):
+async def queue_track(player: wavelink.Player, track: wavelink.Playable):
     await player.queue.put_wait(track)
     if not player.playing and not player.paused:
-        upcoming = player.queue.get()
-        if upcoming:
-            await player.play(upcoming)
+        nxt = player.queue.get()
+        if nxt:
+            await player.play(nxt)
 
 
-def panel_embed(track: wavelink.Playable, requester: discord.abc.User):
-    embed = discord.Embed(title="🎵 NOW PLAYING", color=GOLD)
-    embed.description = f"**[{track.title}]({track.uri})**"
-    embed.add_field(name="Artist", value=track.author or "Unknown", inline=True)
-    embed.add_field(name="Duration", value=f"{track.length // 60000}:{(track.length // 1000) % 60:02d}" if track.length else "Live", inline=True)
-    embed.add_field(name="Requested by", value=requester.mention, inline=True)
-    if track.artwork:
-        embed.set_thumbnail(url=track.artwork)
-    embed.set_footer(text="ABDEL BASET HAMOUDA • MUSIC")
-    return embed
-
-
-class MusicPanel(discord.ui.View):
+class Panel(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=3600)
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            return False
-        player = interaction.guild.voice_client
-        if not player or not interaction.user.voice or interaction.user.voice.channel != player.channel:
-            await interaction.response.send_message("لازم تكون في نفس الروم الصوتي.", ephemeral=True)
+    async def interaction_check(self, inter: discord.Interaction) -> bool:
+        player = inter.guild.voice_client if inter.guild else None
+        if not player or not isinstance(inter.user, discord.Member) or not inter.user.voice or inter.user.voice.channel != player.channel:
+            await inter.response.send_message("لازم تكون في نفس الروم الصوتي.", ephemeral=True)
             return False
         return True
 
+    @discord.ui.button(label="Previous", emoji="⏮️", style=discord.ButtonStyle.secondary)
+    async def previous(self, inter: discord.Interaction, button: discord.ui.Button):
+        await inter.response.send_message("ميزة الرجوع للأغنية السابقة هتتضاف في المرحلة التالية.", ephemeral=True)
+
     @discord.ui.button(label="Pause / Resume", emoji="⏯️", style=discord.ButtonStyle.secondary)
-    async def pause_resume(self, interaction: discord.Interaction, button: discord.ui.Button):
-        player = interaction.guild.voice_client
-        await player.pause(not player.paused)
-        await interaction.response.send_message("تم تحديث التشغيل.", ephemeral=True)
+    async def pause_resume(self, inter: discord.Interaction, button: discord.ui.Button):
+        p = inter.guild.voice_client
+        await p.pause(not p.paused)
+        await inter.response.send_message("تم تحديث التشغيل.", ephemeral=True)
 
     @discord.ui.button(label="Skip", emoji="⏭️", style=discord.ButtonStyle.secondary)
-    async def skip(self, interaction: discord.Interaction, button: discord.ui.Button):
-        player = interaction.guild.voice_client
-        if not player.playing:
-            return await interaction.response.send_message("لا توجد أغنية شغالة.", ephemeral=True)
-        await player.skip()
-        await interaction.response.send_message("تم التخطي.", ephemeral=True)
+    async def skip(self, inter: discord.Interaction, button: discord.ui.Button):
+        p = inter.guild.voice_client
+        if not p.playing:
+            return await inter.response.send_message("مفيش أغنية شغالة.", ephemeral=True)
+        await p.skip()
+        await inter.response.send_message("تم التخطي.", ephemeral=True)
 
     @discord.ui.button(label="Shuffle", emoji="🔀", style=discord.ButtonStyle.secondary)
-    async def shuffle(self, interaction: discord.Interaction, button: discord.ui.Button):
-        player = interaction.guild.voice_client
-        player.queue.shuffle()
-        await interaction.response.send_message("تم خلط قائمة الانتظار.", ephemeral=True)
+    async def shuffle(self, inter: discord.Interaction, button: discord.ui.Button):
+        inter.guild.voice_client.queue.shuffle()
+        await inter.response.send_message("تم خلط الانتظار.", ephemeral=True)
 
     @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger)
-    async def stop(self, interaction: discord.Interaction, button: discord.ui.Button):
-        player = interaction.guild.voice_client
-        player.queue.clear()
-        await player.stop()
-        await interaction.response.send_message("تم إيقاف الموسيقى.", ephemeral=True)
+    async def stop(self, inter: discord.Interaction, button: discord.ui.Button):
+        p = inter.guild.voice_client
+        p.queue.clear()
+        await p.stop()
+        await inter.response.send_message("تم إيقاف الموسيقى.", ephemeral=True)
 
 
-class PlaylistCommands(app_commands.Group):
+class PlaylistPicker(discord.ui.Select):
+    def __init__(self, owner_id: int, rows):
+        self.owner_id = owner_id
+        options = [
+            discord.SelectOption(label=name[:100], description=f"{count} tracks")
+            for _, name, count in rows[:25]
+        ]
+        super().__init__(placeholder="اختار قائمة التشغيل...", min_values=1, max_values=1, options=options)
+
+    async def callback(self, inter: discord.Interaction):
+        if inter.user.id != self.owner_id:
+            return await inter.response.send_message("القائمة دي خاصة بصاحبها.", ephemeral=True)
+        playlist = await store.get(self.owner_id, self.values[0])
+        if not playlist:
+            return await inter.response.send_message("القائمة مش موجودة.", ephemeral=True)
+        items = await store.tracks(playlist[0])
+        if not items:
+            return await inter.response.send_message("القائمة فاضية.", ephemeral=True)
+        player = await voice_player(inter, connect=True)
+        if not player:
+            return
+        await inter.response.defer()
+        loaded = 0
+        for _, url in items:
+            try:
+                result = await wavelink.Playable.search(url)
+                if result:
+                    track = result[0] if isinstance(result, list) else result.tracks[0]
+                    await queue_track(player, track)
+                    loaded += 1
+            except Exception:
+                log.exception("Playlist track failed to load")
+        await inter.followup.send(f"🎶 تمت إضافة {loaded} أغنية من **{playlist[1]}** إلى الانتظار.")
+
+
+class PlaylistPickerView(discord.ui.View):
+    def __init__(self, owner_id: int, rows):
+        super().__init__(timeout=120)
+        self.add_item(PlaylistPicker(owner_id, rows))
+
+
+class PlaylistGroup(app_commands.Group):
     def __init__(self):
         super().__init__(name="playlist", description="قوائم التشغيل الشخصية")
 
-    @app_commands.command(name="create", description="إنشاء قائمة تشغيل خاصة بك")
-    async def create(self, interaction: discord.Interaction, name: app_commands.Range[str, 2, 40]):
-        if await store.create(interaction.user.id, name.strip()):
-            msg = f"تم إنشاء قائمة {discord.utils.escape_markdown(name)} الخاصة بك."
-        else:
-            msg = "عندك قائمة بنفس الاسم بالفعل."
-        await interaction.response.send_message(msg, ephemeral=True)
+    @app_commands.command(name="create", description="إنشاء قائمة خاصة بك")
+    async def create(self, inter: discord.Interaction, name: app_commands.Range[str, 2, 40]):
+        ok = await store.create(inter.user.id, name.strip())
+        await inter.response.send_message("✅ اتعملت قائمتك." if ok else "عندك قائمة بنفس الاسم بالفعل.", ephemeral=True)
 
-    @app_commands.command(name="list", description="عرض قوائمك الشخصية")
-    async def list_playlists(self, interaction: discord.Interaction):
-        rows = await store.list(interaction.user.id)
+    @app_commands.command(name="list", description="عرض قوائمك واختيار واحدة للتشغيل")
+    async def list_playlists(self, inter: discord.Interaction):
+        rows = await store.mine(inter.user.id)
         if not rows:
-            return await interaction.response.send_message("لا توجد قوائم بعد. استخدم playlist create.", ephemeral=True)
-        embed = discord.Embed(title="📚 قوائم التشغيل الخاصة بك", color=GOLD)
+            return await inter.response.send_message("لسه معندكش قوائم. استخدم /playlist create.", ephemeral=True)
+        e = discord.Embed(title="📚 قوائم التشغيل الخاصة بك", color=GOLD)
         for _, name, count in rows[:25]:
-            embed.add_field(name=name, value=f"{count} أغنية", inline=True)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+            e.add_field(name=name, value=f"{count} أغنية", inline=True)
+        await inter.response.send_message(embed=e, view=PlaylistPickerView(inter.user.id, rows), ephemeral=True)
 
     @app_commands.command(name="delete", description="حذف قائمة تملكها")
-    async def delete(self, interaction: discord.Interaction, name: str):
-        ok = await store.delete(interaction.user.id, name)
-        await interaction.response.send_message("تم حذف القائمة." if ok else "القائمة غير موجودة ضمن قوائمك.", ephemeral=True)
+    async def delete(self, inter: discord.Interaction, name: str):
+        ok = await store.delete(inter.user.id, name)
+        await inter.response.send_message("تم حذف القائمة." if ok else "القائمة مش موجودة ضمن قوائمك.", ephemeral=True)
 
     @app_commands.command(name="add", description="إضافة رابط أغنية لقائمتك")
-    async def add(self, interaction: discord.Interaction, name: str, url: str):
+    async def add(self, inter: discord.Interaction, name: str, url: str):
         parsed = urlparse(url)
-        if parsed.scheme not in ("https", "http") or not parsed.netloc:
-            return await interaction.response.send_message("أدخل رابطاً صحيحاً يبدأ بـ https.", ephemeral=True)
-        playlist = await store.get(interaction.user.id, name)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return await inter.response.send_message("أدخل رابط https صحيح.", ephemeral=True)
+        playlist = await store.get(inter.user.id, name)
         if not playlist:
-            return await interaction.response.send_message("القائمة غير موجودة ضمن قوائمك.", ephemeral=True)
-        position = await store.add(playlist[0], url)
-        await interaction.response.send_message(f"تمت إضافة الرابط إلى قائمتك، ترتيبه {position}.", ephemeral=True)
+            return await inter.response.send_message("القائمة مش موجودة ضمن قوائمك.", ephemeral=True)
+        pos = await store.add(playlist[0], url)
+        await inter.response.send_message(f"➕ اتضاف الرابط لقائمتك في المركز {pos}.", ephemeral=True)
 
     @app_commands.command(name="remove", description="حذف أغنية من قائمتك برقمها")
-    async def remove(self, interaction: discord.Interaction, name: str, position: app_commands.Range[int, 1, 500]):
-        playlist = await store.get(interaction.user.id, name)
+    async def remove(self, inter: discord.Interaction, name: str, position: app_commands.Range[int, 1, 500]):
+        playlist = await store.get(inter.user.id, name)
         if not playlist:
-            return await interaction.response.send_message("القائمة غير موجودة ضمن قوائمك.", ephemeral=True)
+            return await inter.response.send_message("القائمة مش موجودة ضمن قوائمك.", ephemeral=True)
         ok = await store.remove(playlist[0], position)
-        await interaction.response.send_message("تم حذف الأغنية." if ok else "رقم الأغنية غير موجود.", ephemeral=True)
+        await inter.response.send_message("تم حذف الأغنية." if ok else "الرقم غير موجود.", ephemeral=True)
 
     @app_commands.command(name="play", description="تشغيل إحدى قوائمك")
-    async def play(self, interaction: discord.Interaction, name: str):
-        playlist = await store.get(interaction.user.id, name)
+    async def play_playlist(self, inter: discord.Interaction, name: str):
+        playlist = await store.get(inter.user.id, name)
         if not playlist:
-            return await interaction.response.send_message("القائمة غير موجودة ضمن قوائمك.", ephemeral=True)
-        entries = await store.tracks(playlist[0])
-        if not entries:
-            return await interaction.response.send_message("القائمة فارغة.", ephemeral=True)
-        player = await player_for(interaction, connect=True)
+            return await inter.response.send_message("القائمة مش موجودة ضمن قوائمك.", ephemeral=True)
+        items = await store.tracks(playlist[0])
+        if not items:
+            return await inter.response.send_message("القائمة فاضية.", ephemeral=True)
+        player = await voice_player(inter, connect=True)
         if not player:
             return
-        await interaction.response.defer()
-        count = 0
-        for _, url in entries:
+        await inter.response.defer()
+        loaded = 0
+        for _, url in items:
             try:
-                results = await wavelink.Playable.search(url)
-                if results:
-                    track = results[0] if isinstance(results, list) else results.tracks[0]
-                    await enqueue(player, track)
-                    count += 1
+                result = await wavelink.Playable.search(url)
+                if result:
+                    track = result[0] if isinstance(result, list) else result.tracks[0]
+                    await queue_track(player, track)
+                    loaded += 1
             except Exception:
-                log.exception("Could not load a playlist item")
-        await interaction.followup.send(f"أضفت {count} أغنية من قائمتك إلى الانتظار.")
+                log.exception("Playlist track failed")
+        await inter.followup.send(f"تمت إضافة {loaded} أغنية للانتظار.")
 
 
 class MusicBot(commands.Bot):
     async def setup_hook(self):
         await store.open()
         if LAVALINK_URI and LAVALINK_PASSWORD:
-            await wavelink.Pool.connect(
-                nodes=[wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD)],
-                client=self,
-            )
-            log.info("Lavalink connected")
+            node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD)
+            await wavelink.Pool.connect(nodes=[node], client=self)
+            log.info("Lavalink node connected")
         else:
-            log.warning("Lavalink not configured; playlist storage is available, audio is disabled")
+            log.warning("Lavalink not configured; audio commands will explain setup requirement")
         await self.tree.sync()
 
     async def close(self):
@@ -289,115 +308,117 @@ class MusicBot(commands.Bot):
         await super().close()
 
 
-intents = discord.Intents.default()
-bot = MusicBot(command_prefix="!", intents=intents)
-bot.tree.add_command(PlaylistCommands())
+bot = MusicBot(command_prefix="!", intents=discord.Intents.default())
+bot.tree.add_command(PlaylistGroup())
 
 
 @bot.tree.command(name="play", description="تشغيل أغنية من رابط أو بحث")
-async def play(interaction: discord.Interaction, query: str):
-    player = await player_for(interaction, connect=True)
+async def play(inter: discord.Interaction, query: str):
+    player = await voice_player(inter, connect=True)
     if not player:
         return
-    await interaction.response.defer()
+    await inter.response.defer()
     try:
-        results = await wavelink.Playable.search(query)
-        if not results:
-            return await interaction.followup.send("لم يتم العثور على نتيجة من مصدر الصوت المتصل.")
-        if isinstance(results, wavelink.Playlist):
-            tracks = list(results.tracks)
+        result = await wavelink.Playable.search(query)
+        if not result:
+            return await inter.followup.send("ملقتش نتيجة من مصدر الصوت المتصل.")
+        if isinstance(result, wavelink.Playlist):
+            tracks = list(result.tracks)
             for track in tracks:
-                await enqueue(player, track)
-            return await interaction.followup.send(f"تمت إضافة {len(tracks)} أغنية إلى الانتظار.")
-        track = results[0]
-        await enqueue(player, track)
-        await interaction.followup.send(embed=panel_embed(track, interaction.user), view=MusicPanel())
+                await queue_track(player, track)
+            return await inter.followup.send(f"تمت إضافة {len(tracks)} أغنية.")
+        track = result[0]
+        await queue_track(player, track)
+        await inter.followup.send(embed=embed_for(track, inter.user), view=Panel())
     except Exception:
-        log.exception("Playback request failed")
-        await interaction.followup.send("تعذر تحميل هذا الرابط أو البحث من مصدر الصوت الحالي.")
+        log.exception("play failed")
+        await inter.followup.send("تعذر تحميل الطلب من مصدر الصوت الحالي.")
+
 
 @bot.tree.command(name="pause", description="إيقاف مؤقت")
-async def pause(interaction: discord.Interaction):
-    player = await player_for(interaction)
-    if not player:
-        return
-    await player.pause(True)
-    await interaction.response.send_message("تم الإيقاف المؤقت.")
+async def pause(inter: discord.Interaction):
+    p = await voice_player(inter)
+    if p:
+        await p.pause(True)
+        await inter.response.send_message("⏸️ تم الإيقاف المؤقت.")
+
 
 @bot.tree.command(name="resume", description="استكمال التشغيل")
-async def resume(interaction: discord.Interaction):
-    player = await player_for(interaction)
-    if not player:
-        return
-    await player.pause(False)
-    await interaction.response.send_message("تم استكمال التشغيل.")
+async def resume(inter: discord.Interaction):
+    p = await voice_player(inter)
+    if p:
+        await p.pause(False)
+        await inter.response.send_message("▶️ تم استكمال التشغيل.")
 
-@bot.tree.command(name="skip", description="تخطي الأغنية الحالية")
-async def skip(interaction: discord.Interaction):
-    player = await player_for(interaction)
-    if not player:
-        return
-    await player.skip()
-    await interaction.response.send_message("تم التخطي.")
+
+@bot.tree.command(name="skip", description="تخطي الأغنية")
+async def skip(inter: discord.Interaction):
+    p = await voice_player(inter)
+    if p:
+        await p.skip()
+        await inter.response.send_message("⏭️ تم التخطي.")
+
 
 @bot.tree.command(name="stop", description="إيقاف الموسيقى ومسح الانتظار")
-async def stop(interaction: discord.Interaction):
-    player = await player_for(interaction)
-    if not player:
-        return
-    player.queue.clear()
-    await player.stop()
-    await interaction.response.send_message("تم إيقاف الموسيقى.")
+async def stop(inter: discord.Interaction):
+    p = await voice_player(inter)
+    if p:
+        p.queue.clear()
+        await p.stop()
+        await inter.response.send_message("⏹️ تم الإيقاف.")
+
 
 @bot.tree.command(name="queue", description="عرض قائمة الانتظار")
-async def queue(interaction: discord.Interaction):
-    player = await player_for(interaction)
-    if not player:
+async def queue(inter: discord.Interaction):
+    p = await voice_player(inter)
+    if not p:
         return
-    upcoming = list(player.queue)[:10]
-    if not upcoming:
-        return await interaction.response.send_message("قائمة الانتظار فارغة.", ephemeral=True)
-    embed = discord.Embed(title="🎶 QUEUE", color=GOLD)
-    embed.description = "\n".join(f"{i}. {discord.utils.escape_markdown(track.title)}" for i, track in enumerate(upcoming, 1))
-    await interaction.response.send_message(embed=embed)
+    tracks = list(p.queue)[:10]
+    if not tracks:
+        return await inter.response.send_message("قائمة الانتظار فاضية.", ephemeral=True)
+    e = discord.Embed(title="🎶 QUEUE", color=GOLD)
+    e.description = "\n".join(f"{i}. {discord.utils.escape_markdown(t.title)}" for i, t in enumerate(tracks, 1))
+    await inter.response.send_message(embed=e)
 
-@bot.tree.command(name="nowplaying", description="عرض الأغنية الحالية ولوحة التحكم")
-async def nowplaying(interaction: discord.Interaction):
-    player = await player_for(interaction)
-    if not player or not player.current:
-        return await interaction.response.send_message("لا توجد أغنية شغالة.", ephemeral=True)
-    await interaction.response.send_message(embed=panel_embed(player.current, interaction.user), view=MusicPanel())
 
-@bot.tree.command(name="volume", description="تغيير الصوت من 1 إلى 100")
-async def volume(interaction: discord.Interaction, level: app_commands.Range[int, 1, 100]):
-    player = await player_for(interaction)
-    if not player:
-        return
-    await player.set_volume(level)
-    await interaction.response.send_message(f"مستوى الصوت: {level}%")
+@bot.tree.command(name="nowplaying", description="عرض لوحة الموسيقى")
+async def nowplaying(inter: discord.Interaction):
+    p = await voice_player(inter)
+    if not p or not p.current:
+        return await inter.response.send_message("مفيش أغنية شغالة.", ephemeral=True)
+    await inter.response.send_message(embed=embed_for(p.current, inter.user), view=Panel())
+
+
+@bot.tree.command(name="volume", description="مستوى الصوت من 1 إلى 100")
+async def volume(inter: discord.Interaction, level: app_commands.Range[int, 1, 100]):
+    p = await voice_player(inter)
+    if p:
+        await p.set_volume(level)
+        await inter.response.send_message(f"🔊 الصوت {level}%.")
+
 
 @bot.tree.command(name="shuffle", description="خلط قائمة الانتظار")
-async def shuffle(interaction: discord.Interaction):
-    player = await player_for(interaction)
-    if not player:
-        return
-    player.queue.shuffle()
-    await interaction.response.send_message("تم خلط قائمة الانتظار.")
+async def shuffle(inter: discord.Interaction):
+    p = await voice_player(inter)
+    if p:
+        p.queue.shuffle()
+        await inter.response.send_message("🔀 تم خلط الانتظار.")
+
 
 @bot.event
 async def on_ready():
     log.info("Logged in as %s", bot.user)
 
+
 @bot.event
 async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
     player = payload.player
     if player and player.queue and not player.playing:
-        next_track = player.queue.get()
-        if next_track:
-            await player.play(next_track)
+        nxt = player.queue.get()
+        if nxt:
+            await player.play(nxt)
 
 
 if not TOKEN:
-    raise RuntimeError("DISCORD_TOKEN is missing. Set it in the hosting environment.")
-
+    raise RuntimeError("DISCORD_TOKEN is missing. Add it to your host's secret environment variables.")
 bot.run(TOKEN)
