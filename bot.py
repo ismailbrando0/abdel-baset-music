@@ -229,8 +229,11 @@ class PlaylistGroup(app_commands.Group):
         super().__init__(name="playlist", description="قوائم التشغيل الشخصية")
 
     @app_commands.command(name="create", description="إنشاء قائمة خاصة بك")
-    async def create(self, inter: discord.Interaction, name: app_commands.Range[str, 2, 40]):
-        ok = await store.create(inter.user.id, name.strip())
+    async def create(self, inter: discord.Interaction, name: str):
+        name = name.strip()
+        if not 2 <= len(name) <= 40:
+            return await inter.response.send_message("اسم القائمة لازم يكون من 2 إلى 40 حرفاً.", ephemeral=True)
+        ok = await store.create(inter.user.id, name)
         await inter.response.send_message("✅ اتعملت قائمتك." if ok else "عندك قائمة بنفس الاسم بالفعل.", ephemeral=True)
 
     @app_commands.command(name="list", description="عرض قوائمك واختيار واحدة للتشغيل")
